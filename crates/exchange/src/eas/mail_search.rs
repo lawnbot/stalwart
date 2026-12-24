@@ -2,9 +2,11 @@
  * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Modified 2026-12-24 by lawnbot: search from the root folder (CollectionId 0).
  */
 
-use super::{context::EasContext, sync::estimate::mail_folder};
+use super::{context::EasContext, folder_sync::ROOT_PARENT_ID, sync::estimate::mail_folder};
 use ::email::cache::{email::MessageCacheAccess, mailbox::MailboxCacheAccess};
 use common::{MessageStoreCache, Server, cache::email::MessageRef};
 use exchange_proto::eas::kql::{FreeText, KqlNode, KqlProperty};
@@ -124,6 +126,10 @@ impl MailSearch {
         collection_id: &str,
         deep: bool,
     ) -> Result<(), ScopeError> {
+        if collection_id == ROOT_PARENT_ID {
+            self.add_root(cache, deep);
+            return Ok(());
+        }
         let node = ctx
             .collection_node(collection_id)
             .ok_or(ScopeError::UnknownFolder)?;
@@ -134,6 +140,14 @@ impl MailSearch {
         }
         self.add_mailbox(cache, folder.id, deep);
         Ok(())
+    }
+
+    /// The root folder holds no mail of its own, so only a deep traversal finds any.
+    fn add_root(&mut self, cache: &MessageStoreCache, deep: bool) {
+        let scope = self.scope.get_or_insert_default();
+        if deep {
+            scope.extend(cache.mailboxes.items.iter().map(|m| m.document_id));
+        }
     }
 
     pub fn add_mailbox(&mut self, cache: &MessageStoreCache, mailbox_id: u32, deep: bool) {
@@ -517,3 +531,58 @@ fn split_phrase(text: &str, quote: char) -> Option<(&str, &str)> {
 #[rustfmt::skip]
 #[path = "../../../../../stalwart-tests/unit/exchange/src/eas/mail_search/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::{MailboxCache, MailboxesCache, MessagesCache};
+    use std::sync::Arc;
+    use types::{metadata::MetadataKinds, special_use::SpecialUse};
+
+    fn mailbox(document_id: u32, parent_id: u32) -> MailboxCache {
+        MailboxCache {
+            document_id,
+            name: "".into(),
+            path: "".into(),
+            role: SpecialUse::None,
+            parent_id,
+            sort_order: 0,
+            subscribers: Default::default(),
+            uid_validity: 0,
+            acls: Default::default(),
+            metadata_kinds: MetadataKinds::NONE,
+        }
+    }
+
+    fn cache() -> MessageStoreCache {
+        let items = [mailbox(0, u32::MAX), mailbox(1, 0), mailbox(7, u32::MAX)];
+        MessageStoreCache {
+            emails: Arc::new(MessagesCache::new(0, Vec::new(), Vec::new())),
+            mailboxes: Arc::new(MailboxesCache {
+                change_id: 0,
+                index: Default::default(),
+                items: items.into(),
+                size: 0,
+            }),
+            update_lock: Default::default(),
+            refresh: Default::default(),
+            last_change_id: 0,
+            size: 0,
+            verification: Default::default(),
+        }
+    }
+
+    #[test]
+    fn deep_root_search_covers_every_mailbox() {
+        let mut search = MailSearch::default();
+        search.add_root(&cache(), true);
+        assert_eq!(search.scope, Some(RoaringBitmap::from_iter([0, 1, 7])));
+    }
+
+    #[test]
+    fn shallow_root_search_covers_no_mailbox() {
+        let mut search = MailSearch::default();
+        search.add_root(&cache(), false);
+        assert_eq!(search.scope, Some(RoaringBitmap::new()));
+    }
+}
