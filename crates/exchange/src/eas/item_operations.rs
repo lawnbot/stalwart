@@ -138,7 +138,7 @@ impl EasItemOperations for Server {
         let cache = self.get_cached_messages(ctx.account_id).await?;
         let mut budget = FetchBudget(MAX_RESPONSE_BYTES);
         Ok(
-            match load_attachment(self, &ctx, &cache, reference, None, &mut budget).await? {
+            match fetch_attachment(self, &ctx, &cache, reference, None, &mut budget).await? {
                 Ok(attachment) => EasResponse::Raw {
                     content_type: HeaderValue::try_from(attachment.content_type)
                         .unwrap_or_else(|_| HeaderValue::from_static(DEFAULT_CONTENT_TYPE)),
@@ -499,7 +499,7 @@ async fn prepare_fetch(
         return Ok(Prepared::Mail(ItemOperationsStatus::UNKNOWN_STORE, None));
     }
     if let Some(reference) = &fetch.file_reference {
-        return load_attachment(server, ctx, cache, reference, fetch.options.range, budget)
+        return fetch_attachment(server, ctx, cache, reference, fetch.options.range, budget)
             .await
             .map(Prepared::File);
     }
@@ -618,6 +618,25 @@ async fn prepare_groupware_fetch(
         kind,
         item.ok_or(ItemOperationsStatus::NOT_FOUND),
     ))
+}
+
+async fn fetch_attachment(
+    server: &Server,
+    ctx: &EasContext<'_>,
+    cache: &MessageStoreCache,
+    reference: &str,
+    range: Option<ItemRange>,
+    budget: &mut FetchBudget,
+) -> trc::Result<Result<Attachment, ItemOperationsStatus>> {
+    if !ctx.policy.allows_attachments() {
+        return Ok(Err(ItemOperationsStatus::ACCESS_DENIED));
+    }
+    let attachment = load_attachment(server, ctx, cache, reference, range, budget).await?;
+    Ok(attachment.and_then(|attachment| {
+        ctx.policy
+            .check_attachment(attachment.total)
+            .map(|_| attachment)
+    }))
 }
 
 async fn load_attachment(

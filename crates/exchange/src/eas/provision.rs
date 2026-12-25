@@ -95,6 +95,16 @@ impl EasProvision for Server {
             return Ok(encode(ctx, &response));
         }
 
+        if let (Some(active), Some(policy)) = (ctx.policy.active(), &request.policy) {
+            return Ok(match active.provision(self, ctx, policy).await? {
+                Ok(policy) => {
+                    response.policy = Some(policy);
+                    encode(ctx, &response)
+                }
+                Err(status) => EasResponse::status(Command::Provision, status.into()),
+            });
+        }
+
         if let Some(policy) = &request.policy {
             response.policy = Some(eas_policy(self, ctx, policy).await?);
         }

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use super::policy::PolicyLookup;
 use crate::{
     folders::{
         FolderNode,
@@ -55,6 +56,7 @@ pub struct EasContext<'x> {
     pub params: RequestParams<'x>,
     pub data_types: Bitmap<DataType>,
     pub session: &'x HttpSessionData,
+    pub policy: PolicyLookup,
     zone: OnceCell<Tz>,
 }
 
@@ -96,6 +98,7 @@ impl<'x> EasContext<'x> {
             params,
             data_types,
             session,
+            policy: PolicyLookup::Off,
             zone: OnceCell::new(),
         }
     }

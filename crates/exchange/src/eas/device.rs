@@ -111,6 +111,7 @@ pub trait EasDeviceAccess: Sync + Send {
         &self,
         ctx: &EasContext<'_>,
         command: Command,
+        policy_key: Option<u32>,
     ) -> impl Future<Output = trc::Result<DeviceGate>> + Send;
 }
 
@@ -140,7 +141,12 @@ impl EasDeviceAccess for Server {
         })
     }
 
-    async fn eas_gate(&self, ctx: &EasContext<'_>, command: Command) -> trc::Result<DeviceGate> {
+    async fn eas_gate(
+        &self,
+        ctx: &EasContext<'_>,
+        command: Command,
+        policy_key: Option<u32>,
+    ) -> trc::Result<DeviceGate> {
         match WipeState::from_code(ctx.device.wipe) {
             WipeState::AccountOnly if !ctx.version.is_16() => {
                 return Ok(DeviceGate::Refuse(EasResponse::Http(
@@ -158,9 +164,10 @@ impl EasDeviceAccess for Server {
                     CommonStatus::REMOTE_WIPE_REQUESTED.into(),
                 )));
             }
+            state if state.is_pending() => return Ok(DeviceGate::Allow),
             _ => {}
         }
 
-        Ok(DeviceGate::Allow)
+        ctx.policy.gate(self, ctx, command, policy_key).await
     }
 }
