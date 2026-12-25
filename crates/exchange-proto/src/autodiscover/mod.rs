@@ -18,10 +18,11 @@ pub use mobilesync::{
     MobileServer, MobileSyncAction, MobileSyncResponse, write_mobilesync_response,
 };
 pub use pox::{
-    AdAccount, AdUser, AuthPackage, Encryption, ExchangeProtocol, MailProtocol, MailboxAccess,
-    OutlookRedirect, OutlookResponse, OwaAuthMethods, OwaUrl, PoxErrorCode, PoxParseError,
-    PoxParseErrorKind, PoxRequest, RpcBlocks, UrlPair, WebBlock, WebBlocks, parse_pox_request,
-    write_outlook_redirect, write_outlook_response, write_pox_error,
+    AdAccount, AdUser, AltMailboxKind, AltMailboxTarget, AlternativeMailbox, AuthPackage,
+    Encryption, ExchangeProtocol, MailProtocol, MailboxAccess, OutlookRedirect, OutlookResponse,
+    OwaAuthMethods, OwaUrl, PoxErrorCode, PoxParseError, PoxParseErrorKind, PoxRequest, RpcBlocks,
+    UrlPair, WebBlock, WebBlocks, parse_pox_request, write_outlook_redirect,
+    write_outlook_response, write_pox_error,
 };
 pub use settings::{SettingKind, UserSettingName};
 pub use soap::{
