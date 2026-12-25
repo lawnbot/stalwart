@@ -231,7 +231,7 @@ pub async fn prepare_probe(
             change_id: key.change_id,
             page: key.page,
         },
-        cutoff: filter_cutoff(class_options),
+        cutoff: ctx.policy.class_cutoff(class, filter_cutoff(class_options)),
     }))
 }
 

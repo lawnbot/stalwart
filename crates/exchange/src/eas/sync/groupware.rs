@@ -1005,7 +1005,7 @@ pub(super) async fn sync_groupware(
     let item_options = options.options.first();
     let body = BodyChoice::select(item_options, false);
     let cutoff = match kind {
-        GroupwareKind::Calendar => filter_cutoff(item_options),
+        GroupwareKind::Calendar => ctx.policy.calendar_cutoff(filter_cutoff(item_options)),
         GroupwareKind::Tasks | GroupwareKind::Contacts => None,
     };
     let scope = ItemScope::of(kind, item_options);

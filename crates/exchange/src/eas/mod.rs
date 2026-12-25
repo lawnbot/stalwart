@@ -22,6 +22,7 @@ pub mod meeting_response;
 pub mod move_items;
 pub mod oof;
 pub mod ping;
+pub mod policy;
 pub mod provision;
 pub mod resolve_recipients;
 pub mod response;
@@ -43,6 +44,7 @@ use crate::eas::{
     meeting_response::EasMeetingResponse,
     move_items::EasMoveItems,
     ping::EasPingCommand,
+    policy::PolicyLookup,
     provision::EasProvision,
     resolve_recipients::EasResolveRecipients,
     response::{ContentCoding, EasResponse, options_response},
@@ -180,9 +182,10 @@ impl EasHandler for Server {
             Err(err) => return Err(err),
         };
 
-        let ctx = EasContext::new(access_token, device, version, line.params, session);
+        let mut ctx = EasContext::new(access_token, device, version, line.params, session);
+        ctx.policy = PolicyLookup::resolve(self, ctx.account_id).await?;
 
-        match self.eas_gate(&ctx, command).await? {
+        match self.eas_gate(&ctx, command, line.policy_key).await? {
             DeviceGate::Allow => {}
             DeviceGate::Refuse(response) => return Ok(response.into_http(Some(version))),
         }

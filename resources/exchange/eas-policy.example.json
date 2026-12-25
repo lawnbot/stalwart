@@ -1,0 +1,34 @@
+{
+  "Policies": [
+    {
+      "Name": "Default",
+      "IsDefault": true,
+      "AllowNonProvisionableDevices": true,
+      "PasswordEnabled": true,
+      "MinPasswordLength": 4,
+      "MaxInactivityTimeLock": "00:15:00"
+    },
+    {
+      "Name": "Strict",
+      "AllowNonProvisionableDevices": false,
+      "DevicePolicyRefreshInterval": "7.00:00:00",
+      "PasswordEnabled": true,
+      "AlphanumericPasswordRequired": true,
+      "AllowSimplePassword": false,
+      "MinPasswordLength": 8,
+      "MinPasswordComplexCharacters": 2,
+      "MaxPasswordFailedAttempts": 10,
+      "MaxInactivityTimeLock": "00:05:00",
+      "PasswordExpiration": "Unlimited",
+      "PasswordHistory": 5,
+      "RequireDeviceEncryption": true,
+      "MaxAttachmentSize": "25MB",
+      "MaxEmailAgeFilter": "OneMonth",
+      "MaxCalendarAgeFilter": "SixMonths"
+    }
+  ],
+  "Assignments": {
+    "chef@example.com": "Strict",
+    "vertrieb@example.com": "Strict"
+  }
+}

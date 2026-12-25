@@ -882,7 +882,7 @@ async fn sync_node(
         let entries = target.entries(&cache);
         let scope = ChangeScope {
             current: &entries,
-            cutoff: filter_cutoff(mail_options),
+            cutoff: ctx.policy.email_cutoff(filter_cutoff(mail_options)),
             snapshot: cache.last_change_id,
             window,
             bytes: budget.bytes,
