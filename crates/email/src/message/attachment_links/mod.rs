@@ -10,7 +10,10 @@
 //! the stored file, so that rewriting the sender's own copy of a message later
 //! gives the links that the recipients got. See `resources/attachment-links.md`.
 
+mod record;
 mod rewrite;
+
+pub use record::purge_expired_attachments;
 
 use super::{
     ingest::{EmailIngest, IngestEmail, IngestSource, IngestedEmail},
@@ -33,6 +36,7 @@ use groupware::{
 };
 use mail_parser::{Message, MessageParser};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use record::{LinkRecord, NONCE_LEN, is_in_trash};
 use registry::{schema::enums::StorageQuota, types::EnumImpl};
 use rewrite::{Labels, Link, large_attachments, rewrite};
 use std::sync::OnceLock;
@@ -53,9 +57,9 @@ pub const LINK_PATH: &str = "attachment";
 const SIZE_ENV: &str = "STALWART_ATTACHMENT_LINKS_SIZE";
 const TITLE_ENV: &str = "STALWART_ATTACHMENT_LINKS_TITLE";
 const DEFAULT_SIZE: usize = 8 * 1024 * 1024;
-const KEY_CONTEXT: &str = "stalwart attachment download link v1";
+const KEY_CONTEXT: &str = "stalwart attachment download link v2";
 const MAC_LEN: usize = 32;
-const TOKEN_LEN: usize = 2 * size_of::<u32>() + MAC_LEN;
+const TOKEN_LEN: usize = 2 * size_of::<u32>() + NONCE_LEN + MAC_LEN;
 const MAX_NAME_LEN: usize = 180;
 const MAX_ATTEMPTS: usize = 3;
 const BLOB_HOLD_SECS: u64 = 60;
@@ -205,29 +209,38 @@ pub async fn link_stored_message(
         .map(Some)
 }
 
-/// The file behind the token of a link, if it was not changed or deleted.
+/// The file behind the token of a link. `None` does not tell why: the link may
+/// be forged, or the file expired, deleted or changed.
 pub async fn open_link(server: &Server, token: &str) -> trc::Result<Option<LinkedFile>> {
-    let Some((account_id, document_id, mac)) = parse_token(token) else {
+    // Only links that this server issued get as far as the store.
+    let Some(token) = LinkToken::parse(token, &server.core.oauth.oauth_key) else {
+        return Ok(None);
+    };
+    let (account_id, document_id) = (token.account_id, token.document_id);
+    if server.try_account(account_id).await?.is_none() {
+        return Ok(None);
+    }
+    let Some(record) = LinkRecord::get(server, account_id, document_id)
+        .await?
+        .filter(|record| record.nonce == token.nonce && !record.is_expired(now()))
+    else {
         return Ok(None);
     };
     let Some(node) = file_node(server, account_id, document_id).await? else {
         return Ok(None);
     };
+    if is_in_trash(server, account_id, &node).await? {
+        return Ok(None);
+    }
     let FileNodeContent::File(file) = node.content else {
         return Ok(None);
     };
-    // Compares in constant time.
-    if link_mac(
-        &server.core.oauth.oauth_key,
-        account_id,
-        document_id,
-        &file.blob_hash,
-    ) != blake3::Hash::from_bytes(mac)
-    {
+    if file.blob_hash != record.hash {
         return Ok(None);
     }
     Ok(Some(LinkedFile {
-        name: node.name,
+        // Not the current name, which the sender may have changed since.
+        name: record.name,
         media_type: file
             .media_type
             .unwrap_or_else(|| DEFAULT_MEDIA_TYPE.to_string()),
@@ -270,7 +283,7 @@ async fn process(
         );
         let data = part.decoded();
         let hash = BlobHash::generate(data.as_ref());
-        let Some(document_id) = store_file(
+        let Some((document_id, record)) = store_file(
             server, account_id, &folder, &name, media_type, &data, &hash, storage,
         )
         .await?
@@ -282,7 +295,12 @@ async fn process(
             size: data.len(),
             url: link_url(
                 &server.core.network.http.url_https,
-                &link_token(&server.core.oauth.oauth_key, account_id, document_id, &hash),
+                &LinkToken {
+                    account_id,
+                    document_id,
+                    nonce: record.nonce,
+                }
+                .encode(&server.core.oauth.oauth_key),
                 &name,
             ),
             name,
@@ -308,12 +326,12 @@ async fn store_file(
     data: &[u8],
     hash: &BlobHash,
     storage: Storage,
-) -> trc::Result<Option<u32>> {
+) -> trc::Result<Option<(u32, LinkRecord)>> {
     // Files with the same name and other content get part of the hash as suffix.
     let names = [name.to_string(), name_with_hash(name, hash)];
     let folder_path = canonical_path_segment(folder);
     let mut attempt = 0;
-    loop {
+    'attempt: loop {
         attempt += 1;
         let resources = server
             .fetch_groupware_resources(account_id, account_id, SyncCollection::FileNode)
@@ -336,11 +354,26 @@ async fn store_file(
             match existing {
                 Some(existing) => {
                     let document_id = existing.document_id();
-                    if file_node(server, account_id, document_id)
+                    // Files without a record were stored by the user.
+                    if let Some(record) = LinkRecord::get(server, account_id, document_id)
                         .await?
-                        .is_some_and(|node| node.file().is_some_and(|file| file.blob_hash == *hash))
+                        .filter(|record| record.hash == *hash)
+                        && file_node(server, account_id, document_id)
+                            .await?
+                            .is_some_and(|node| {
+                                node.file().is_some_and(|file| file.blob_hash == *hash)
+                            })
                     {
-                        return Ok(Some(document_id));
+                        if storage == Storage::Existing {
+                            return Ok(Some((document_id, record)));
+                        }
+                        match record.renew(server, account_id, document_id).await {
+                            Ok(record) => return Ok(Some((document_id, record))),
+                            Err(err) if err.is_assertion_failure() && attempt < MAX_ATTEMPTS => {
+                                continue 'attempt;
+                            }
+                            Err(err) => return Err(err.caused_by(trc::location!())),
+                        }
                     }
                 }
                 None if free_name.is_none() => free_name = Some(name),
@@ -355,6 +388,7 @@ async fn store_file(
                 .into_err()
                 .details("No free name for the attachment."));
         };
+        let record = LinkRecord::new(hash.clone(), name);
         let result = async {
             let folder_id = match folder_id {
                 Some(folder_id) => folder_id,
@@ -379,13 +413,13 @@ async fn store_file(
                 account_id,
                 folder_id + 1,
                 name,
-                Some((media_type.clone(), data, hash)),
+                Some((media_type.clone(), data, &record)),
             )
             .await
         }
         .await;
         match result {
-            Ok(document_id) => return Ok(Some(document_id)),
+            Ok(document_id) => return Ok(Some((document_id, record))),
             // Another message created the folder or the file at the same time.
             Err(err) if err.is_assertion_failure() && attempt < MAX_ATTEMPTS => {}
             Err(err) => return Err(err.caused_by(trc::location!())),
@@ -398,7 +432,7 @@ async fn insert_node(
     account_id: u32,
     parent_id: u32,
     name: &str,
-    file: Option<(String, &[u8], &BlobHash)>,
+    file: Option<(String, &[u8], &LinkRecord)>,
 ) -> trc::Result<u32> {
     let account = server.account(account_id).await?;
     let changed_by = server.account_info(account_id).await?.changed_by();
@@ -416,7 +450,7 @@ async fn insert_node(
     let slot = batch.reserve_document_id(account_id, Collection::FileNode);
     batch.with_account_id(account_id);
     let mut blob_hold = None;
-    if let Some((media_type, data, hash)) = file {
+    if let Some((media_type, data, record)) = &file {
         // SPDX-SnippetBegin
         // SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
         // SPDX-License-Identifier: LicenseRef-SEL
@@ -428,7 +462,7 @@ async fn insert_node(
         let (blob_hash, hold) = server
             .hold_blob(
                 account_id,
-                hash.clone(),
+                record.hash.clone(),
                 data,
                 BLOB_HOLD_SECS,
                 &server.core.blob.file,
@@ -439,7 +473,7 @@ async fn insert_node(
         node.content = FileNodeContent::File(FileProperties {
             blob_hash,
             size: data.len() as u32,
-            media_type: Some(media_type),
+            media_type: Some(media_type.clone()),
             executable: false,
         });
         server.limit_disk_quota(&mut batch, &account);
@@ -458,6 +492,9 @@ async fn insert_node(
                 .with_changed_by(changed_by),
         )
         .caused_by(trc::location!())?;
+    if let Some((_, _, record)) = file {
+        batch.set(LinkRecord::class(), record.serialize());
+    }
     server
         .commit_batch(batch)
         .await
@@ -490,34 +527,50 @@ fn link_url(base: &str, token: &str, name: &str) -> String {
     )
 }
 
-fn link_mac(secret: &str, account_id: u32, document_id: u32, hash: &BlobHash) -> blake3::Hash {
-    let mut hasher = blake3::Hasher::new_keyed(&blake3::derive_key(KEY_CONTEXT, secret.as_bytes()));
-    hasher.update(&account_id.to_be_bytes());
-    hasher.update(&document_id.to_be_bytes());
-    hasher.update(hash.as_slice());
-    hasher.finalize()
+struct LinkToken {
+    account_id: u32,
+    document_id: u32,
+    nonce: [u8; NONCE_LEN],
 }
 
-fn link_token(secret: &str, account_id: u32, document_id: u32, hash: &BlobHash) -> String {
-    let mut token = Vec::with_capacity(TOKEN_LEN);
-    token.extend_from_slice(&account_id.to_be_bytes());
-    token.extend_from_slice(&document_id.to_be_bytes());
-    token.extend_from_slice(link_mac(secret, account_id, document_id, hash).as_bytes());
-    URL_SAFE_NO_PAD.encode(&token)
-}
-
-fn parse_token(token: &str) -> Option<(u32, u32, [u8; MAC_LEN])> {
-    if token.len() > TOKEN_LEN * 2 {
-        return None;
+impl LinkToken {
+    fn payload(&self) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(TOKEN_LEN);
+        payload.extend_from_slice(&self.account_id.to_be_bytes());
+        payload.extend_from_slice(&self.document_id.to_be_bytes());
+        payload.extend_from_slice(&self.nonce);
+        payload
     }
-    let token = URL_SAFE_NO_PAD.decode(token.as_bytes()).ok()?;
-    let (account_id, rest) = token.split_first_chunk::<4>()?;
-    let (document_id, mac) = rest.split_first_chunk::<4>()?;
-    Some((
-        u32::from_be_bytes(*account_id),
-        u32::from_be_bytes(*document_id),
-        mac.try_into().ok()?,
-    ))
+
+    fn encode(&self, secret: &str) -> String {
+        let mut token = self.payload();
+        let mac = Self::mac(secret, &token);
+        token.extend_from_slice(mac.as_bytes());
+        URL_SAFE_NO_PAD.encode(&token)
+    }
+
+    fn parse(token: &str, secret: &str) -> Option<Self> {
+        if token.len() > TOKEN_LEN * 2 {
+            return None;
+        }
+        let token = URL_SAFE_NO_PAD.decode(token.as_bytes()).ok()?;
+        let (payload, mac) = token.split_last_chunk::<MAC_LEN>()?;
+        // Compares in constant time.
+        if Self::mac(secret, payload) != blake3::Hash::from_bytes(*mac) {
+            return None;
+        }
+        let (account_id, rest) = payload.split_first_chunk::<4>()?;
+        let (document_id, nonce) = rest.split_first_chunk::<4>()?;
+        Some(LinkToken {
+            account_id: u32::from_be_bytes(*account_id),
+            document_id: u32::from_be_bytes(*document_id),
+            nonce: nonce.try_into().ok()?,
+        })
+    }
+
+    fn mac(secret: &str, payload: &[u8]) -> blake3::Hash {
+        blake3::keyed_hash(&blake3::derive_key(KEY_CONTEXT, secret.as_bytes()), payload)
+    }
 }
 
 fn file_name(name: &str) -> String {
@@ -615,24 +668,26 @@ mod attachment_link_tests {
     use super::*;
 
     #[test]
-    fn tokens_are_bound_to_the_file() {
-        let hash = BlobHash::generate(b"a".as_slice());
-        let token = link_token("secret", 7, 9, &hash);
-        assert_eq!(token, link_token("secret", 7, 9, &hash));
-        let (account_id, document_id, mac) = parse_token(&token).unwrap();
-        assert_eq!((account_id, document_id), (7, 9));
-        assert_eq!(link_mac("secret", 7, 9, &hash).as_bytes(), &mac);
-        for other in [
-            link_mac("other", 7, 9, &hash),
-            link_mac("secret", 8, 9, &hash),
-            link_mac("secret", 7, 8, &hash),
-            link_mac("secret", 7, 9, &BlobHash::generate(b"b".as_slice())),
-        ] {
-            assert_ne!(other.as_bytes(), &mac);
+    fn tokens_cannot_be_forged() {
+        let link = LinkToken {
+            account_id: 7,
+            document_id: 9,
+            nonce: [3; NONCE_LEN],
+        };
+        let token = link.encode("secret");
+        let parsed = LinkToken::parse(&token, "secret").unwrap();
+        assert_eq!(parsed.payload(), link.payload());
+        assert!(LinkToken::parse(&token, "other").is_none());
+        let bytes = URL_SAFE_NO_PAD.decode(token.as_bytes()).unwrap();
+        for position in 0..bytes.len() {
+            let mut bytes = bytes.clone();
+            bytes[position] ^= 1;
+            assert!(LinkToken::parse(&URL_SAFE_NO_PAD.encode(&bytes), "secret").is_none());
         }
-        assert!(parse_token("").is_none());
-        assert!(parse_token(&token[1..]).is_none());
-        assert!(parse_token(&format!("{token}AAAA")).is_none());
+        for cut in 0..token.len() {
+            assert!(LinkToken::parse(&token[..cut], "secret").is_none());
+        }
+        assert!(LinkToken::parse(&format!("{token}AAAA"), "secret").is_none());
     }
 
     #[test]
