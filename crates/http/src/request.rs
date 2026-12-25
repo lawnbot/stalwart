@@ -11,6 +11,7 @@ use crate::{
         BOOKING_PAGE, LOGIN_PAGE, POLL_PAGE, RSVP_PAGE, ui_asset, visitor_page,
         visitor_page_with_status,
     },
+    attachment::download_attachment,
     auth::{
         authenticate::{Authenticator, HttpAuthenticated, HttpHeaders},
         oauth::{
@@ -45,6 +46,7 @@ use common::{
 };
 use compact_str::{CompactString, ToCompactString};
 use dav::{DavMethod, request::DavRequestHandler};
+use email::message::attachment_links::LINK_PATH;
 #[cfg(feature = "exchange")]
 use exchange::{
     ExchangeRequestHandler,
@@ -799,6 +801,11 @@ impl ParseHttp for Server {
                     // SPDX-SnippetEnd
                     _ => (),
                 }
+            }
+            LINK_PATH if matches!(*req.method(), Method::GET | Method::HEAD) => {
+                self.is_http_anonymous_request_allowed(session.remote_ip)
+                    .await?;
+                return download_attachment(self, &req, path.next().unwrap_or_default()).await;
             }
             "robots.txt" => {
                 // Limit anonymous requests

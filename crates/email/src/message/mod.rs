@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
+pub mod attachment_links;
 pub mod body;
 pub mod copy;
 pub mod delete;

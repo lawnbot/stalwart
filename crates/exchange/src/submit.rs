@@ -23,6 +23,7 @@ use email::{
     cache::{MessageCacheFetch, email::MessageCacheAccess},
     mailbox::INBOX_ID,
     message::{
+        attachment_links::{link_attachments, link_sent_copy},
         ingest::{IngestEmail, IngestSource},
         messagedata::{KEYWORD_BITS, MessageData, SERVER_SET_KEYWORDS},
     },
@@ -479,7 +480,30 @@ impl SubmitTask {
                 return Ok(Err(err));
             }
         };
-        let (wire, retained) = envelope.into_wire(raw);
+        let (mut wire, mut retained) = envelope.into_wire(raw);
+        if let Some(message) =
+            link_attachments(server, account_id, &wire.message, self.session_id).await
+        {
+            wire.message = message;
+            retained = Some(match retained {
+                // Kept apart from the message because of its Bcc field.
+                Some(copy) => {
+                    let raw = copy.build();
+                    SentCopy {
+                        raw: link_sent_copy(server, account_id, &raw)
+                            .await
+                            .unwrap_or(raw),
+                        prefix: Vec::new(),
+                        draft: DraftCopy::Rewritten,
+                    }
+                }
+                None => SentCopy {
+                    raw: wire.message.clone(),
+                    prefix: Vec::new(),
+                    draft: DraftCopy::Rewritten,
+                },
+            });
+        }
         let after_queue = disposition.after_queue(retained, &wire.message);
         Ok(self
             .queue(account, wire, reservation)

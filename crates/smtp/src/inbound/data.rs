@@ -33,6 +33,7 @@ use common::{
     scripts::ScriptModification,
 };
 use compact_str::{CompactString, ToCompactString};
+use email::message::attachment_links::link_attachments;
 use mail_auth::{
     AuthenticatedMessage, AuthenticationResults, Dkim2Result, DkimResult, DmarcResult, ReceivedSpf,
     SpfOutput, SpfResult,
@@ -80,7 +81,19 @@ impl MessageOrigin {
 impl<T: SessionStream> Session<T> {
     pub async fn queue_message(&mut self, origin: MessageOrigin) -> Cow<'static, [u8]> {
         // Parse message
-        let raw_message = std::mem::take(&mut self.data.message);
+        let mut raw_message = std::mem::take(&mut self.data.message);
+        if origin == MessageOrigin::Client
+            && let Some(account) = &self.data.authenticated_as
+            && let Some(linked) = Box::pin(link_attachments(
+                &self.server,
+                account.account_id(),
+                &raw_message,
+                self.data.session_id,
+            ))
+            .await
+        {
+            raw_message = linked;
+        }
         let _message_memory = match self.data.message_memory.take() {
             Some(mut memory) => {
                 let required = (raw_message.len() as u64).saturating_mul(PROCESSING_MEMORY_FACTOR);

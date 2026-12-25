@@ -8,6 +8,7 @@
 
 pub mod api;
 mod assets;
+mod attachment;
 pub mod auth;
 pub mod branding;
 pub mod form;
