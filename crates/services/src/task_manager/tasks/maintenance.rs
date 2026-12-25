@@ -26,6 +26,7 @@ use common::{
 use email::{
     cache::MessageCacheFetch,
     message::{
+        attachment_links::purge_expired_attachments,
         delete::EmailDeletion,
         messagedata::{EmailMessageData, MessageData, PendingMessageData},
     },
@@ -487,6 +488,7 @@ async fn account_maintenance(
     match task.maintenance_type {
         TaskAccountMaintenanceType::Purge => {
             server.purge_account(task.account_id.document_id()).await?;
+            purge_expired_attachments(server, task.account_id.document_id()).await?;
             #[cfg(feature = "exchange")]
             if server.core.exchange.enabled {
                 server
