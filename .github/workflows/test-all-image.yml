@@ -1,0 +1,100 @@
+name: "test-all image"
+
+# Builds ghcr.io/<owner>/<repo>:test-all on every push to the test-all branch.
+#
+# The image is built without the "enterprise" feature: the Stalwart Enterprise
+# License does not allow redistribution, so a public image may only contain the
+# AGPL-3.0 edition. Such an image cannot open a data store that was created by
+# the official images, which include that feature.
+
+on:
+  push:
+    branches: ["test-all"]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: Build and push
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set names
+        run: |
+          set -eu
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=${GITHUB_SHA::8}" >> "$GITHUB_ENV"
+
+      # Uses the Dockerfile of upstream, so that its changes need no work here.
+      - name: Remove the enterprise feature
+        run: |
+          set -eu
+          sed 's/ enterprise\([ "]\)/\1/' Dockerfile > "$RUNNER_TEMP/Dockerfile"
+          grep -- --features "$RUNNER_TEMP/Dockerfile"
+          grep -q -- --features "$RUNNER_TEMP/Dockerfile"
+          grep -q exchange "$RUNNER_TEMP/Dockerfile"
+          if grep -q enterprise "$RUNNER_TEMP/Dockerfile"; then
+            echo "::error::The Dockerfile still enables the enterprise feature"
+            exit 1
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ runner.temp }}/Dockerfile
+          platforms: linux/amd64
+          load: true
+          provenance: false
+          tags: |
+            ${{ env.IMAGE }}:test-all
+            ${{ env.IMAGE }}:test-all-${{ env.SHORT_SHA }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+          cache-from: type=gha
+          cache-to: type=gha,mode=max,ignore-error=true
+
+      - name: Check that the image starts
+        run: |
+          set -eu
+          docker run -d --name stalwart -p 127.0.0.1:8080:8080 "$IMAGE:test-all"
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/healthz/live; then
+              docker rm -f stalwart > /dev/null
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::The server did not start"
+          docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' stalwart
+          exit 1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Push
+        run: |
+          set -eu
+          docker push "$IMAGE:test-all-$SHORT_SHA"
+          docker push "$IMAGE:test-all"
+          echo "Pushed \`$IMAGE:test-all\` and \`$IMAGE:test-all-$SHORT_SHA\`" >> "$GITHUB_STEP_SUMMARY"
