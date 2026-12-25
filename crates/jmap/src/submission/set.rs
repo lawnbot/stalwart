@@ -14,7 +14,10 @@ use common::{
 };
 use email::{
     identity::Identity,
-    message::metadata::{HeaderId, MetadataRow},
+    message::{
+        attachment_links::{link_attachments, link_stored_message},
+        metadata::{HeaderId, MetadataRow},
+    },
     submission::{
         Address, Delivered, DeliveryResults, DeliveryStatus, EmailSubmission, QUEUED_REPLY,
         UndoStatus,
@@ -119,6 +122,17 @@ impl EmailSubmissionSet for Server {
         };
 
         // Process creates
+        let on_success_updated = request
+            .arguments
+            .on_success_update_email
+            .iter()
+            .flat_map(|update| update.iter())
+            .filter_map(|(id, _)| match id {
+                MaybeIdReference::Reference(id) => Some(id.clone()),
+                MaybeIdReference::Id(_) | MaybeIdReference::Invalid(_) => None,
+            })
+            .collect::<Vec<_>>();
+        let mut replaced_email_ids = Vec::new();
         let mut success_email_ids = HashMap::new();
         let mut changed_email_ids = HashMap::new();
         let mut batch = BatchBuilder::new();
@@ -139,7 +153,27 @@ impl EmailSubmissionSet for Server {
                 .send_message(account_id, &response, instance, object)
                 .await?
             {
-                Ok(submission) => {
+                Ok(mut submission) => {
+                    // File the message again if it was sent with links
+                    if on_success_updated.contains(&id) {
+                        match Box::pin(link_stored_message(self, account_id, submission.email_id))
+                            .await
+                        {
+                            Ok(Some(email)) => {
+                                replaced_email_ids.push(Id::from_parts(
+                                    submission.thread_id,
+                                    submission.email_id,
+                                ));
+                                submission.email_id = email.document_id;
+                                submission.thread_id = email.thread_id;
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                trc::error!(err.caused_by(trc::location!()));
+                            }
+                        }
+                    }
+
                     // Add id mapping
                     success_email_ids.insert(
                         id.clone(),
@@ -420,13 +454,13 @@ impl EmailSubmissionSet for Server {
         let destroy = request
             .arguments
             .on_success_destroy_email
-            .map(|ids| {
-                ids.into_iter()
-                    .filter_map(resolve_email_id)
-                    .map(MaybeInvalid::Value)
-                    .collect::<Vec<_>>()
-            })
-            .filter(|ids| !ids.is_empty());
+            .into_iter()
+            .flatten()
+            .filter_map(resolve_email_id)
+            .chain(replaced_email_ids)
+            .map(MaybeInvalid::Value)
+            .collect::<Vec<_>>();
+        let destroy = Some(destroy).filter(|ids| !ids.is_empty());
         if update.is_some() || destroy.is_some() {
             *next_call = Call {
                 id: String::new(),
@@ -737,6 +771,9 @@ impl EmailSubmissionSet for Server {
         };
         let (raw_message, message_memory) = blob.into_parts();
         let message = stripped.unwrap_or(raw_message);
+        let message = Box::pin(link_attachments(self, account_id, &message, 0))
+            .await
+            .unwrap_or(message);
 
         // Begin local SMTP session
         let origin = MessageOrigin::Submission { account_id };

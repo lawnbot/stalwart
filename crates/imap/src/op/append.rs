@@ -10,11 +10,14 @@ use common::{
     MAX_RECEIVED_AT, auth::BuildAccessToken, ipc::PushNotification, network::SessionStream,
 };
 use email::{
-    mailbox::JUNK_ID,
-    message::ingest::{
-        IngestEmail, IngestSource, IngestedEmail,
-        group::{IngestGroup, ThreadKey},
-        recheck::ThreadRecheck,
+    mailbox::{JUNK_ID, SENT_ID},
+    message::{
+        attachment_links::link_sent_copy,
+        ingest::{
+            IngestEmail, IngestSource, IngestedEmail,
+            group::{IngestGroup, ThreadKey},
+            recheck::ThreadRecheck,
+        },
     },
 };
 use imap_proto::{
@@ -184,7 +187,17 @@ impl<T: SessionStream> SessionData<T> {
         let limits = &self.server.core.email.limits;
         let grouping = arguments.messages.len() > 1;
         let mut group = IngestGroup::with_max_emails(arguments.messages.len());
-        for message in arguments.messages {
+        for mut message in arguments.messages {
+            if mailbox_id == SENT_ID
+                && let Some(linked) = Box::pin(link_sent_copy(
+                    &self.server,
+                    self.account_id,
+                    &message.message,
+                ))
+                .await
+            {
+                message.message = linked;
+            }
             let parsed = MessageParser::new().parse(&message.message);
             if let Some(parsed) = &parsed
                 && let Err(err) = limits.validate_header_section(parsed)
